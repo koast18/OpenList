@@ -561,7 +561,7 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 	// is exactly that case. Spool it to a real file first, like the app does
 	// (it always uploads from a local file).
 	size := stream.GetSize()
-	src, cleanup, err := d.uploadSource(ctx, stream, size)
+	src, seekable, cleanup, err := d.uploadSource(ctx, stream, size)
 	if err != nil {
 		return err
 	}
@@ -574,6 +574,12 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 			}
 			size = st.Size()
 		}
+	}
+	// Retrying a part means rewinding it. When the source cannot rewind, retries
+	// would fail with a seek error, so they are disabled instead of pretending.
+	retryTimes := upload2CRetryTimes
+	if !seekable {
+		retryTimes = 0
 	}
 	if size < 0 {
 		return fmt.Errorf("cannot upload %q: size is %d", stream.GetName(), size)
@@ -592,8 +598,10 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 	// purpose: other callers use that assertion to decide whether a body can be
 	// buffered and replayed.
 	var content io.Reader = driver.NewLimitedUploadStream(ctx, src)
-	if sk, ok := driver.NewSeekableLimitedUploadStream(ctx, src); ok {
-		content = sk
+	if seekable {
+		if sk, ok := driver.NewSeekableLimitedUploadStream(ctx, src); ok {
+			content = sk
+		}
 	}
 	_, err = d.client.Upload2C(d.getSpaceType(), wopansdk.Upload2CFile{
 		Name:        stream.GetName(),
@@ -617,25 +625,48 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 				partIndex, float64(partSize)/1024/1024, elapsed.Seconds(), rate, stream.GetName())
 		},
 		Ctx:        ctx,
-		RetryTimes: upload2CRetryTimes,
+		RetryTimes: retryTimes,
 	})
 	return err
 }
 
-// uploadSource returns a seekable reader for the upload, spooling to a temp file
-// when the incoming stream cannot be rewound or has no known length.
-func (d *Wopan) uploadSource(ctx context.Context, stream model.FileStreamer, size int64) (io.Reader, func(), error) {
+// uploadSource returns the reader to upload from, and reports whether it can be
+// rewound (which is what part retries need).
+//
+// Spooling to disk is only done when the length is unknown, because upload2C
+// derives totalPart from the size and sends it to the server: without a length
+// the request is rejected. A known-size stream is uploaded straight through --
+// copying it to a temp file first would write every byte to disk twice, and the
+// S3 gateway already stores multipart parts on disk, so that doubles the wear for
+// nothing. The cost of not spooling is that a rewind is impossible, so the caller
+// must then disable retries instead.
+func (d *Wopan) uploadSource(ctx context.Context, stream model.FileStreamer, size int64) (io.Reader, bool, func(), error) {
 	cleanup := func() {}
+
 	if f := stream.GetFile(); f != nil {
-		if _, ok := interface{}(f).(io.Seeker); ok && size > 0 {
-			return f, cleanup, nil
+		if _, ok := interface{}(f).(io.Seeker); ok {
+			return f, true, cleanup, nil
+		}
+		if size > 0 {
+			// Real file without seek support: stream it, no retries.
+			return f, false, cleanup, nil
 		}
 	}
-	// No real file, or a size we cannot trust: copy the body out once, so the
-	// upload has both a length and the ability to rewind for part retries.
+
+	if size >= 0 {
+		// Length is known, so no spooling is needed. The stream may or may not be
+		// seekable; uploadSourceWithSeek decides that on the interface.
+		if _, seekable := stream.(io.Seeker); seekable {
+			return stream, true, cleanup, nil
+		}
+		return stream, false, cleanup, nil
+	}
+
+	// Unknown length: copy the body out once so the upload has a size. This is the
+	// S3 PutObject path, where the request body has no Content-Length.
 	tmp, err := os.CreateTemp("", "wopan-upload-*")
 	if err != nil {
-		return nil, cleanup, fmt.Errorf("create temp file: %w", err)
+		return nil, false, cleanup, fmt.Errorf("create temp file: %w", err)
 	}
 	cleanup = func() {
 		_ = tmp.Close()
@@ -643,13 +674,13 @@ func (d *Wopan) uploadSource(ctx context.Context, stream model.FileStreamer, siz
 	}
 	if _, err := io.Copy(tmp, stream); err != nil {
 		cleanup()
-		return nil, func() {}, fmt.Errorf("spool upload body: %w", err)
+		return nil, false, func() {}, fmt.Errorf("spool upload body: %w", err)
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		cleanup()
-		return nil, func() {}, fmt.Errorf("rewind temp file: %w", err)
+		return nil, false, func() {}, fmt.Errorf("rewind temp file: %w", err)
 	}
-	return tmp, cleanup, nil
+	return tmp, true, cleanup, nil
 }
 
 func (d *Wopan) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
