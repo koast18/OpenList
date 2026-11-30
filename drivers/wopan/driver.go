@@ -13,7 +13,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	wopansdk "github.com/OpenListTeam/wopan-sdk-go"
 	"github.com/go-resty/resty/v2"
@@ -30,7 +29,7 @@ const minAccessTokenLen = 16
 // Without it a single flaky 8 MiB part fails the whole upload.
 const upload2CRetryTimes = 3
 
-// listPageSize is the page size used when looking an entry up by name. The
+// listPageSize is the page size used when an entry is looked up by name. The
 // server caps the page, so a directory with more entries falls back to paging.
 const listPageSize = 100
 
@@ -110,11 +109,11 @@ func (d *Wopan) usesBuiltinLogin() bool {
 // snippet in wopan_form.js calls this on an explicit click only.
 func (d *Wopan) SendSmsCode(ctx context.Context) error {
 	if d.Phone == "" {
-		return errors.New("璇峰厛濉啓鎵嬫満鍙凤紙phone锛?)
+		return errors.New("请先填写手机号（phone）")
 	}
 	// Reuse the client Init built when there is one (it carries the configured
 	// transport, UA and credentials); otherwise build a throwaway one, which is
-	// the case for the admin endpoint 鈥?it instantiates a fresh driver from the
+	// the case for the admin endpoint — it instantiates a fresh driver from the
 	// stored addition just to send the code.
 	client := d.client
 	if client == nil {
@@ -130,7 +129,7 @@ func (d *Wopan) SendSmsCode(ctx context.Context) error {
 	if err := client.SendMessageCode(d.Phone, 1, "app_send", func(req *resty.Request) {
 		req.SetContext(ctx)
 	}); err != nil {
-		return fmt.Errorf("鍙戦€佺煭淇￠獙璇佺爜澶辫触锛?w", err)
+		return fmt.Errorf("发送短信验证码失败：%w", err)
 	}
 	return nil
 }
@@ -308,14 +307,13 @@ func (d *Wopan) login(ctx context.Context) error {
 
 // Get resolves a single path without listing a whole directory.
 //
-// This driver used to leave driver.Getter unimplemented, so every existence
-// check fell back to op.Get's "list the parent and search it" path. On a
-// directory with thousands of entries each forced list costs seconds, and an
-// upload performs several of them (check the target, check the temp name, check
-// the directory again), which is why uploads sat in "finishing" long after the
-// last chunk had been sent.
+// This driver used to leave driver.Getter unimplemented, so every existence check
+// fell back to op.Get's "list the parent and search it" path. On a directory with
+// thousands of entries each forced listing costs seconds, and one upload performs
+// several of them (target exists? temp name exists? is the directory there?),
+// which is why uploads sat in "finishing" long after the last chunk was sent.
 //
-// QueryAllFiles supports a name search, so one request answers the question.
+// QueryAllFiles supports paging, so one small page answers the question.
 func (d *Wopan) Get(ctx context.Context, path string) (model.Obj, error) {
 	path = utils.FixAndCleanPath(path)
 	if path == "/" {
@@ -333,26 +331,18 @@ func (d *Wopan) Get(ctx context.Context, path string) (model.Obj, error) {
 		return nil, err
 	}
 
-	data, err := d.client.QueryAllFiles(d.getSpaceType(), parentID, 0, listPageSize,
-		wopansdk.SortTimeDesc, d.getFamilyID(), func(req *resty.Request) {
-			req.SetContext(ctx)
-		})
+	obj, err := d.findEntry(ctx, parentID, name)
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range data.Files {
-		if f != nil && f.Name == name {
-			return fileToObj(f)
-		}
+	if obj == nil {
+		return nil, pkgerrors.WithStack(errs.ObjectNotFound)
 	}
-	return nil, pkgerrors.WithStack(errs.ObjectNotFound)
+	return obj, nil
 }
 
-// resolveDirID walks a directory path segment by segment and returns its id.
-//
-// It is only used by Get and only walks the directories involved, so a deep path
-// costs one small listing per level, not one listing of the final directory with
-// all of its children.
+// resolveDirID walks the directories of a path and returns the id of the last
+// one. Only the directories on the path are queried, never their full contents.
 func (d *Wopan) resolveDirID(ctx context.Context, dirPath string) (string, error) {
 	if dirPath == "/" || dirPath == "" {
 		return d.RootFolderID, nil
@@ -374,10 +364,9 @@ func (d *Wopan) resolveDirID(ctx context.Context, dirPath string) (string, error
 	return parentID, nil
 }
 
-// findEntry returns the entry called name directly under parentID, or nil.
+// findEntry returns the entry named name directly under parentID, or nil.
 func (d *Wopan) findEntry(ctx context.Context, parentID, name string) (*Object, error) {
-	pageNum := 0
-	for {
+	for pageNum := 0; ; pageNum++ {
 		data, err := d.client.QueryAllFiles(d.getSpaceType(), parentID, pageNum, listPageSize,
 			wopansdk.SortTimeDesc, d.getFamilyID(), func(req *resty.Request) {
 				req.SetContext(ctx)
@@ -393,12 +382,15 @@ func (d *Wopan) findEntry(ctx context.Context, parentID, name string) (*Object, 
 			if err != nil {
 				return nil, err
 			}
-			return obj.(*Object), nil
+			typed, ok := obj.(*Object)
+			if !ok {
+				return nil, errors.New("unexpected object type")
+			}
+			return typed, nil
 		}
 		if len(data.Files) < listPageSize {
 			return nil, nil
 		}
-		pageNum++
 	}
 }
 
@@ -407,13 +399,13 @@ func (d *Wopan) findEntry(ctx context.Context, parentID, name string) (*Object, 
 func (d *Wopan) loginError(err error, clientID string) error {
 	switch {
 	case errors.Is(err, wopansdk.ErrSmsCodeRequired):
-		return fmt.Errorf("杩欎釜璐﹀彿涓嶈兘鍙敤瀵嗙爜鐧诲綍锛屾湇鍔＄瑕佹眰鐭俊楠岃瘉鐮侊紙clientId=%s锛夈€?+
-			"鏈┍鍔ㄤ笉浼氳嚜鍔ㄥ彂鐭俊锛氳鍦ㄥ瓨鍌ㄧ紪杈戦〉鐐广€屽彂閫佺煭淇￠獙璇佺爜銆嶆寜閽紙姣忔鐐瑰嚮鍙彂涓€鏉★級锛?+
-			"鏀跺埌鍚庡～杩?sms_code 鍐嶄繚瀛?, clientID)
+		return fmt.Errorf("这个账号不能只用密码登录，服务端要求短信验证码（clientId=%s）。"+
+			"本驱动不会自动发短信：请在存储编辑页点「发送短信验证码」按钮（每次点击只发一条），"+
+			"收到后填进 sms_code 再保存", clientID)
 	case errors.Is(err, wopansdk.ErrVerificationCodeRequired):
-		return fmt.Errorf("鑱旈€氫簯鐩樿姹傚浘褰㈤獙璇佺爜锛氬厛鐢ㄤ换鎰?uuid 鎵撳紑 %s/api-user/getverifycode?uuid=<uuid> 鐪嬪浘"+
-			"锛堟妸 <uuid> 鎹㈡垚浣犺嚜宸辩敓鎴愮殑闅忔満涓诧級锛屽啀鎶婅涓插～杩?verify_uuid銆佸浘涓婂瓧绗﹀～杩?verify_code锛岀劧鍚庨噸鏂版寕杞姐€?+
-			"褰撳墠 clientId=%s", wopansdk.DefaultBaseURL, clientID)
+		return fmt.Errorf("联通云盘要求图形验证码：先用任意 uuid 打开 %s/api-user/getverifycode?uuid=<uuid> 看图"+
+			"（把 <uuid> 换成你自己生成的随机串），再把该串填进 verify_uuid、图上字符填进 verify_code，然后重新挂载。"+
+			"当前 clientId=%s", wopansdk.DefaultBaseURL, clientID)
 	}
 	return fmt.Errorf("login failed: %w (clientId=%s; if the password is correct, try switching client_mark)", err, clientID)
 }
@@ -561,14 +553,16 @@ func (d *Wopan) Remove(ctx context.Context, obj model.Obj) error {
 }
 
 func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
-	// upload2C retries a part by rewinding, which only works on a seekable
-	// source. Ask for the rate-limited view that is actually seekable: the plain
-	// RateLimitReader deliberately does not expose Seek, so an unconditional
-	// assertion here would lie to every caller.
+	// Prefer the seekable view of the stream: upload2C retries a part by
+	// rewinding, which only works when the source implements io.Seeker.
 	var src io.Reader = stream
 	if f := stream.GetFile(); f != nil {
 		src = f
 	}
+	// upload2C retries a part by rewinding, so ask for the rate-limited view that
+	// really is seekable. The plain RateLimitReader does not expose Seek on
+	// purpose: other callers use that assertion to decide whether a body can be
+	// buffered and replayed.
 	var content io.Reader = driver.NewLimitedUploadStream(ctx, src)
 	if sk, ok := driver.NewSeekableLimitedUploadStream(ctx, src); ok {
 		content = sk
