@@ -16,6 +16,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/time/rate"
@@ -637,8 +638,16 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	// if file exist and size = 0, delete it
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, file.GetName())
-	tempName := file.GetName() + ".openlist_to_delete"
+	// The temp name must be unique per attempt. With a fixed
+	// "<name>.openlist_to_delete", any interrupted upload left that exact name
+	// behind, and every later upload of the same file failed forever with the
+	// storage's "name already in use" error (WoPan: rsp_code 130012).
+	tempName := file.GetName() + ".openlist_to_delete." + uuid.NewString()[:8]
 	tempPath := stdpath.Join(dstDirPath, tempName)
+	// Leftovers of the old fixed-name scheme are harmless now: the rename target
+	// is unique, so it can never collide. They are removed by the one-off cleanup
+	// rather than a per-upload directory listing, which would add a List call to
+	// every single upload.
 	fi, err := GetUnwrap(ctx, storage, dstPath)
 	if err == nil {
 		if fi.GetSize() == 0 {

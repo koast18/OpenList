@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -13,6 +14,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	wopansdk "github.com/OpenListTeam/wopan-sdk-go"
 	"github.com/go-resty/resty/v2"
+	log "github.com/sirupsen/logrus"
 )
 
 // minAccessTokenLen mirrors the check inside the SDK: the first 16 bytes of the
@@ -466,6 +468,18 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 	}, dstDir.GetID(), d.getFamilyID(), wopansdk.Upload2COption{
 		OnProgress: func(current, total int64) {
 			up(100 * float64(current) / float64(total))
+		},
+		// Per-part timing. Without it a slow upload cannot be attributed: the
+		// transfer, the dispatcher calls around it and the server-side merge all
+		// look the same from the outside.
+		OnPartDone: func(partIndex, partSize int64, elapsed time.Duration) {
+			kib := float64(partSize) / 1024
+			rate := 0.0
+			if elapsed > 0 {
+				rate = kib / elapsed.Seconds()
+			}
+			log.Infof("[wopan] part %d done: %.1f MiB in %.2fs (%.0f KiB/s) file=%s",
+				partIndex, float64(partSize)/1024/1024, elapsed.Seconds(), rate, stream.GetName())
 		},
 		Ctx:        ctx,
 		RetryTimes: upload2CRetryTimes,
