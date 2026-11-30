@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	stdpath "path"
 	"strconv"
 	"strings"
@@ -554,12 +555,30 @@ func (d *Wopan) Remove(ctx context.Context, obj model.Obj) error {
 }
 
 func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
-	// Prefer the seekable view of the stream: upload2C retries a part by
-	// rewinding, which only works when the source implements io.Seeker.
-	var src io.Reader = stream
-	if f := stream.GetFile(); f != nil {
-		src = f
+	// upload2C needs a known length: totalPart is derived from it and fileSize is
+	// sent to the server, so a negative size produces a rejected request (HTTP
+	// 400). The S3 gateway hands over an HTTP body whose length is unknown, which
+	// is exactly that case. Spool it to a real file first, like the app does
+	// (it always uploads from a local file).
+	size := stream.GetSize()
+	src, cleanup, err := d.uploadSource(ctx, stream, size)
+	if err != nil {
+		return err
 	}
+	defer cleanup()
+	if size < 0 {
+		if f, ok := src.(*os.File); ok {
+			st, statErr := f.Stat()
+			if statErr != nil {
+				return fmt.Errorf("determine upload size: %w", statErr)
+			}
+			size = st.Size()
+		}
+	}
+	if size <= 0 {
+		return fmt.Errorf("cannot upload %q: size is %d", stream.GetName(), size)
+	}
+
 	// upload2C retries a part by rewinding, so ask for the rate-limited view that
 	// really is seekable. The plain RateLimitReader does not expose Seek on
 	// purpose: other callers use that assertion to decide whether a body can be
@@ -568,9 +587,9 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 	if sk, ok := driver.NewSeekableLimitedUploadStream(ctx, src); ok {
 		content = sk
 	}
-	_, err := d.client.Upload2C(d.getSpaceType(), wopansdk.Upload2CFile{
+	_, err = d.client.Upload2C(d.getSpaceType(), wopansdk.Upload2CFile{
 		Name:        stream.GetName(),
-		Size:        stream.GetSize(),
+		Size:        size,
 		Content:     content,
 		ContentType: stream.GetMimetype(),
 	}, dstDir.GetID(), d.getFamilyID(), wopansdk.Upload2COption{
@@ -593,6 +612,36 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 		RetryTimes: upload2CRetryTimes,
 	})
 	return err
+}
+
+// uploadSource returns a seekable reader for the upload, spooling to a temp file
+// when the incoming stream cannot be rewound or has no known length.
+func (d *Wopan) uploadSource(ctx context.Context, stream model.FileStreamer, size int64) (io.Reader, func(), error) {
+	cleanup := func() {}
+	if f := stream.GetFile(); f != nil {
+		if _, ok := interface{}(f).(io.Seeker); ok && size > 0 {
+			return f, cleanup, nil
+		}
+	}
+	// No real file, or a size we cannot trust: copy the body out once, so the
+	// upload has both a length and the ability to rewind for part retries.
+	tmp, err := os.CreateTemp("", "wopan-upload-*")
+	if err != nil {
+		return nil, cleanup, fmt.Errorf("create temp file: %w", err)
+	}
+	cleanup = func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}
+	if _, err := io.Copy(tmp, stream); err != nil {
+		cleanup()
+		return nil, func() {}, fmt.Errorf("spool upload body: %w", err)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, func() {}, fmt.Errorf("rewind temp file: %w", err)
+	}
+	return tmp, cleanup, nil
 }
 
 func (d *Wopan) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
