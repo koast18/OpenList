@@ -44,6 +44,17 @@ func NewLimitedUploadStream(ctx context.Context, r io.Reader) *RateLimitReader {
 	}
 }
 
+// NewSeekableLimitedUploadStream returns a rate-limited view of r that really is
+// an io.Seeker, or (nil, false) when r cannot seek.
+//
+// Drivers that rewind an upload (part retries) must use this instead of asserting
+// io.Seeker on the plain RateLimitReader: that type does not expose Seek on
+// purpose, because callers elsewhere use the assertion to decide whether the body
+// can be buffered and replayed.
+func NewSeekableLimitedUploadStream(ctx context.Context, r io.Reader) (*stream.SeekableRateLimitReader, bool) {
+	return stream.NewSeekableRateLimitReader(ctx, r, stream.ServerUploadLimit)
+}
+
 func NewLimitedUploadFile(ctx context.Context, f model.File) *RateLimitFile {
 	return &RateLimitFile{
 		File:    f,

@@ -2,6 +2,9 @@ package wopandriver
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -25,6 +28,13 @@ type woPanMock struct {
 	refreshed int
 	badUA     int
 	smsSent   int
+	// files maps a parent directory id to the entries QueryAllFiles returns, so a
+	// test can assert that a lookup only asks for one small page.
+	files map[string][]map[string]any
+	// listCalls records the pageSize of every QueryAllFiles call.
+	listCalls []int
+	// accessToken is the token the mock decrypts params with.
+	accessToken string
 	// smsGate makes AppLoginAccount answer {"needSmsCode":"1"} with no token,
 	// which is what an account that cannot log in with a password alone gets.
 	smsGate bool
@@ -102,7 +112,7 @@ func (m *woPanMock) transport(t *testing.T) http.RoundTripper {
 		case wopansdk.KeyFamilyUserCurrentEncode:
 			data = `{"defaultHomeId":42}`
 		case wopansdk.KeyQueryAllFiles:
-			data = `{"files":[]}`
+			data = m.filesResponse(t, raw)
 		}
 		body := `{"STATUS":"200","RSP":{"RSP_CODE":"` + rspCode + `","RSP_DESC":"` + rspDesc + `","DATA":` + data + `}}`
 		return &http.Response{
@@ -273,6 +283,66 @@ func TestInitClientBuiltinLogin(t *testing.T) {
 // a password login that stops at the SMS-code gate must never reach
 // sendMessageCodeBase, however often Init runs. Sending a code is a separate,
 // explicit action (SendSmsCode + the form button).
+// filesResponse answers QueryAllFiles from the fixture and records the requested
+// page size, so a test can assert the driver never sweeps a whole directory.
+//
+// The param is AES-encrypted with accessToken[:16]; the mock decrypts it with the
+// same key so the parent id and page size are real values, not guesses.
+func (m *woPanMock) filesResponse(t *testing.T, raw []byte) string {
+	t.Helper()
+	var req struct {
+		Body struct {
+			Param string `json:"param"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("decode QueryAllFiles body: %v", err)
+	}
+	plain := decryptWoParam(t, req.Body.Param, m.accessToken)
+
+	var q struct {
+		ParentDirectoryID string `json:"parentDirectoryId"`
+		PageSize          int    `json:"pageSize"`
+	}
+	if err := json.Unmarshal([]byte(plain), &q); err != nil {
+		t.Fatalf("decode QueryAllFiles param %q: %v", plain, err)
+	}
+	m.listCalls = append(m.listCalls, q.PageSize)
+
+	out, err := json.Marshal(map[string]any{"files": m.files[q.ParentDirectoryID]})
+	if err != nil {
+		t.Fatalf("marshal fixture: %v", err)
+	}
+	return string(out)
+}
+
+// decryptWoParam decrypts a dispatcher param with the AES-CBC key derived from
+// the access token, mirroring what the SDK does.
+func decryptWoParam(t *testing.T, param, accessToken string) string {
+	t.Helper()
+	key := accessToken
+	if len(key) > 16 {
+		key = key[:16]
+	}
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		t.Fatalf("aes key: %v", err)
+	}
+	data, err := base64.StdEncoding.DecodeString(param)
+	if err != nil {
+		t.Fatalf("base64: %v", err)
+	}
+	out := make([]byte, len(data))
+	cipher.NewCBCDecrypter(block, []byte(wopansdk.DefaultIV)).CryptBlocks(out, data)
+	if len(out) == 0 {
+		return ""
+	}
+	if pad := int(out[len(out)-1]); pad > 0 && pad <= len(out) {
+		out = out[:len(out)-pad]
+	}
+	return string(out)
+}
+
 func TestLoginNeverSendsSmsImplicitly(t *testing.T) {
 	mock := &woPanMock{smsGate: true}
 	d := &Wopan{Addition: Addition{Phone: "13800000000", Password: "secret"}}
@@ -311,6 +381,58 @@ func TestSendSmsCodeIsExplicit(t *testing.T) {
 	}
 	if mock.smsSent != 2 {
 		t.Fatalf("sendMessageCodeBase called %d time(s) after two clicks, want 2", mock.smsSent)
+	}
+}
+
+// TestGetDoesNotListWholeDirectory is the regression test for the "stuck in
+// finishing" uploads: an existence check must resolve by name inside the parent,
+// not by listing a directory that holds thousands of entries.
+func TestGetDoesNotListWholeDirectory(t *testing.T) {
+	mock := &woPanMock{accessToken: "0123456789abcdef", files: map[string][]map[string]any{
+		"0": {
+			{"id": "dir1", "name": "sub", "type": 0, "createTime": "20260101120000"},
+			{"id": "f1", "fid": "fid1", "name": "target.bin", "type": 1, "size": 42,
+				"createTime": "20260101120000"},
+		},
+		"dir1": {
+			{"id": "f2", "fid": "fid2", "name": "inner.bin", "type": 1, "size": 7,
+				"createTime": "20260101120000"},
+		},
+	}}
+	d := &Wopan{Addition: Addition{AccessToken: "0123456789abcdef"}}
+	mock.accessToken = "0123456789abcdef"
+	newTestClient(d, mock.transport(t))
+	d.client.SetAccessToken("0123456789abcdef")
+
+	obj, err := d.Get(context.Background(), "/target.bin")
+	if err != nil {
+		t.Fatalf("Get(/target.bin) error: %v", err)
+	}
+	if obj.GetName() != "target.bin" || obj.IsDir() {
+		t.Fatalf("unexpected obj: %+v", obj)
+	}
+
+	inner, err := d.Get(context.Background(), "/sub/inner.bin")
+	if err != nil {
+		t.Fatalf("Get(/sub/inner.bin) error: %v", err)
+	}
+	if inner.GetName() != "inner.bin" {
+		t.Fatalf("unexpected obj: %+v", inner)
+	}
+
+	if _, err := d.Get(context.Background(), "/missing.bin"); err == nil {
+		t.Fatal("expected ObjectNotFound for a missing name")
+	}
+
+	// The whole point: every lookup must have been a single small page, never a
+	// full-directory sweep.
+	for _, n := range mock.listCalls {
+		if n > listPageSize {
+			t.Fatalf("a listing asked for %d entries; existence checks must not page the whole directory", n)
+		}
+	}
+	if len(mock.listCalls) == 0 {
+		t.Fatal("expected the driver to query the parent directory")
 	}
 }
 

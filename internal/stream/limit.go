@@ -35,6 +35,14 @@ var (
 	ServerUploadLimit   Limiter
 )
 
+// RateLimitReader wraps a reader with a limiter.
+//
+// It deliberately does NOT implement io.Seeker. Callers such as the S3 backend
+// decide whether to buffer the body to a temp file by type-asserting to
+// io.Seeker; an unconditional Seek that errors on an unseekable source makes
+// every such upload fail at the first rewind with "stream is not seekable".
+// Seekable callers use NewSeekableRateLimitReader, which only exists when the
+// source really can seek.
 type RateLimitReader struct {
 	io.Reader
 	Limiter Limiter
@@ -62,15 +70,28 @@ func (r *RateLimitReader) Close() error {
 	return nil
 }
 
-// Seek forwards to the wrapped reader when it is seekable. Without it the
-// rate-limited view of an upload stream loses the ability to rewind, and a
-// driver that retries a part (upload2C) can no longer recover from a transient
-// network error.
-func (r *RateLimitReader) Seek(offset int64, whence int) (int64, error) {
-	if s, ok := r.Reader.(io.Seeker); ok {
-		return s.Seek(offset, whence)
+// SeekableRateLimitReader is a rate-limited view of a real io.ReadSeeker, so a
+// caller's io.Seeker assertion is truthful and rewinding (upload retries) works.
+type SeekableRateLimitReader struct {
+	RateLimitReader
+	seeker io.Seeker
+}
+
+// NewSeekableRateLimitReader returns a seekable, rate-limited view of r, or
+// (nil, false) when r cannot seek.
+func NewSeekableRateLimitReader(ctx context.Context, r io.Reader, limiter Limiter) (*SeekableRateLimitReader, bool) {
+	s, ok := r.(io.Seeker)
+	if !ok {
+		return nil, false
 	}
-	return 0, errors.New("stream is not seekable")
+	return &SeekableRateLimitReader{
+		RateLimitReader: RateLimitReader{Reader: r, Limiter: limiter, Ctx: ctx},
+		seeker:          s,
+	}, true
+}
+
+func (r *SeekableRateLimitReader) Seek(offset int64, whence int) (int64, error) {
+	return r.seeker.Seek(offset, whence)
 }
 
 type RateLimitWriter struct {
