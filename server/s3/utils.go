@@ -31,7 +31,9 @@ func mapBackendError(err error) error {
 	// 500, which rclone and kopia retry forever; a 400 with the reason stops the
 	// retry loop and tells the user what is actually wrong.
 	if stderrors.Is(err, errs.NotSupport) || stderrors.Is(err, errs.NotImplement) {
-		return gofakes3.ErrorMessage(gofakes3.ErrInvalidRequest, err.Error())
+		// ErrNotImplemented maps to a 4xx "not implemented" response, which clients
+		// treat as permanent instead of retrying.
+		return gofakes3.ErrorMessage(gofakes3.ErrNotImplemented, err.Error())
 	}
 	return err
 }
