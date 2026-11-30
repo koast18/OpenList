@@ -575,8 +575,16 @@ func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStre
 			size = st.Size()
 		}
 	}
-	if size <= 0 {
+	if size < 0 {
 		return fmt.Errorf("cannot upload %q: size is %d", stream.GetName(), size)
+	}
+	if size == 0 {
+		// WoPan itself refuses empty files: the app validates fileSize != 0 before
+		// it even registers an upload (UploadTask.java:676, error 10000), and
+		// upload2C answers HTTP 400 for a zero-length part (measured). Failing here
+		// with a clear message stops tools such as kopia/rclone from retrying a
+		// write that can never succeed.
+		return fmt.Errorf("%w: WoPan 不支持 0 字节文件（%q）", errs.NotSupport, stream.GetName())
 	}
 
 	// upload2C retries a part by rewinding, so ask for the rate-limited view that
