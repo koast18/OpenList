@@ -391,47 +391,42 @@ func TestSendSmsCodeIsExplicit(t *testing.T) {
 // finishing" uploads: an existence check must resolve by name inside the parent,
 // not by listing a directory that holds thousands of entries.
 func TestGetDoesNotListWholeDirectory(t *testing.T) {
-	mock := &woPanMock{accessToken: "0123456789abcdef", files: map[string][]map[string]any{
-		"0": {
-			{"id": "dir1", "name": "sub", "type": 0, "createTime": "20260101120000"},
-			{"id": "f1", "fid": "fid1", "name": "target.bin", "type": 1, "size": 42,
-				"createTime": "20260101120000"},
+	// dir1 is the root, dir2 is "sub". The fixture is keyed by parent id, mirroring
+	// what QueryAllFiles answers for a given parentDirectoryId.
+	mock := &woPanMock{
+		accessToken: "0123456789abcdef",
+		files: map[string][]map[string]any{
+			"dir1": {
+				{"id": "dir2", "name": "sub", "type": 0, "size": 0, "createTime": "20260101120000"},
+			},
+			"dir2": {
+				{"id": "f1", "fid": "fid1", "name": "inner.bin", "type": 1, "size": 42,
+					"createTime": "20260101120000"},
+			},
 		},
-		"dir1": {
-			{"id": "f2", "fid": "fid2", "name": "inner.bin", "type": 1, "size": 7,
-				"createTime": "20260101120000"},
-		},
-	}}
+	}
 	d := &Wopan{Addition: Addition{AccessToken: "0123456789abcdef"}}
-	mock.accessToken = "0123456789abcdef"
+	d.RootFolderID = "dir1"
 	newTestClient(d, mock.transport(t))
 	d.client.SetAccessToken("0123456789abcdef")
 
-	obj, err := d.Get(context.Background(), "/target.bin")
-	if err != nil {
-		t.Fatalf("Get(/target.bin) error: %v", err)
-	}
-	if obj.GetName() != "target.bin" || obj.IsDir() {
-		t.Fatalf("unexpected obj: %+v", obj)
-	}
-
-	inner, err := d.Get(context.Background(), "/sub/inner.bin")
+	obj, err := d.Get(context.Background(), "/sub/inner.bin")
 	if err != nil {
 		t.Fatalf("Get(/sub/inner.bin) error: %v", err)
 	}
-	if inner.GetName() != "inner.bin" {
-		t.Fatalf("unexpected obj: %+v", inner)
+	if obj.GetName() != "inner.bin" || obj.IsDir() {
+		t.Fatalf("unexpected obj: %+v", obj)
 	}
 
-	if _, err := d.Get(context.Background(), "/missing.bin"); err == nil {
+	if _, err := d.Get(context.Background(), "/sub/missing.bin"); err == nil {
 		t.Fatal("expected ObjectNotFound for a missing name")
 	}
 
-	// The whole point: every lookup must have been a single small page, never a
-	// full-directory sweep.
+	// The point of the fix: every lookup asks for one small page, never sweeps a
+	// directory that holds thousands of entries.
 	for _, n := range mock.listCalls {
 		if n > listPageSize {
-			t.Fatalf("a listing asked for %d entries; existence checks must not page the whole directory", n)
+			t.Fatalf("a listing asked for %d entries; lookups must not page a whole directory", n)
 		}
 	}
 	if len(mock.listCalls) == 0 {
