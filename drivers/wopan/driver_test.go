@@ -132,6 +132,9 @@ func newTestClient(d *Wopan, rt http.RoundTripper) {
 	d.client.SetAccessToken(d.AccessToken)
 	d.client.SetPhone(d.Phone)
 	d.client.SetHttpClient(&http.Client{Transport: rt})
+	// The edge answers 403 without a browser UA, and the mock enforces it, so the
+	// test client must be set up exactly like Init does.
+	d.client.SetUserAgent(wopansdk.DefaultUA)
 	d.client.OnRefreshToken(d.setTokens)
 	d.applyClientCredentials(d.preferredClientMark())
 }
