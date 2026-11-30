@@ -26,6 +26,13 @@ func mapBackendError(err error) error {
 	if stderrors.Is(err, errs.TemporaryCapacity) {
 		return gofakes3.ErrSlowDown
 	}
+	// A storage that cannot represent the object is a permanent condition, not a
+	// transient server fault. Reporting it as an unmapped error turns it into a
+	// 500, which rclone and kopia retry forever; a 400 with the reason stops the
+	// retry loop and tells the user what is actually wrong.
+	if stderrors.Is(err, errs.NotSupport) || stderrors.Is(err, errs.NotImplement) {
+		return gofakes3.ErrorMessage(gofakes3.ErrInvalidRequest, err.Error())
+	}
 	return err
 }
 

@@ -242,6 +242,9 @@ func (b *s3Backend) PutObject(
 	meta map[string]string,
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
+	// Classify storage-level refusals here as well: without this a driver that
+	// cannot represent the object surfaces as a 500 and the client retries forever.
+	defer func() { err = mapBackendError(err) }()
 	return result, b.putStream(ctx, bucketName, objectName, meta, input, size)
 }
 
